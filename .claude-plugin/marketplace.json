@@ -9,6 +9,11 @@
       "name": "conventional-commit",
       "source": "./plugins/conventional-commit",
       "description": "Write Conventional Commits messages from your changes"
+    },
+    {
+      "name": "feature",
+      "source": "./plugins/feature",
+      "description": "Take a feature from request to prod with two approvals"
     }
   ]
 }
