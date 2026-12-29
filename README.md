@@ -7,7 +7,7 @@ Reusable AI skills for everyday development work. Each skill is its own plugin, 
 | Skill | What it does |
 |---|---|
 | [conventional-commit](plugins/conventional-commit/skills/conventional-commit/SKILL.md) | Writes Conventional Commits messages from your changes |
-| [feature](plugins/feature/skills/feature/SKILL.md) | Takes a feature from request to prod with two approvals |
+| [feature](plugins/feature/skills/feature/SKILL.md) | Takes a feature from request to prod with approvals that match its risk |
 
 ## Install
 
@@ -43,7 +43,9 @@ Codex reads `.agents/skills/` instead of `.claude/skills/`. A copied skill does 
 
 ### `/feature`
 
-For the short name, copy its folder into the product's `.claude/skills/`, as above with `feature` in place of `conventional-commit`. A plugin install gives `/feature:feature`. It needs Claude Code.
+For the short name, copy its folder into the product's `.claude/skills/`, as above with `feature` in place of `conventional-commit`. A plugin install gives `/feature:feature`. It needs Claude Code and Python 3.9 or later.
+
+Run `/feature setup` once in the product. It writes `.claude/feature.json` with the project's commands, and can add the GitHub workflow that keeps work moving with your laptop closed.
 
 ## Layout
 

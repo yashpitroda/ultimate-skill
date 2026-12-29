@@ -1,6 +1,6 @@
 # Spec: `/feature` command, V1
 
-Status: built 2026-12-29, not yet run on a real feature.
+Status: replaced by [V2](2026-12-29-feature-v2-design.md).
 Intent: [feature-command.md](../../intent/feature-command.md). Long-term direction: [ai-product-workflow.md](../../ai-product-workflow.md). Where they differ, this spec wins for V1.
 
 ## Objective

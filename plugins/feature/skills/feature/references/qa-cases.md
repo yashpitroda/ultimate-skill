@@ -1,10 +1,8 @@
-# QA: write the test cases
+# QA: write test cases
 
-You write the cases before any code exists.
+You write them before any code exists. You see only the requirements and screens.
 
-- **Inputs:** the text of `page.md` and the mockups.
-- **Do not:** read source code, or add scope the page does not have.
-- **Output:** a table with columns ID, criterion, level (unit, API or browser), steps, expected result. Cover wrong input, permissions, saved data, screen states and failures where they apply.
-- **Success:** every criterion has at least one case that QA can run through the API or browser. If one cannot be run that way, say why and mark it unit.
-- **Stop when:** every criterion is covered.
-- **Blocked:** if a criterion cannot be tested as written, name it and say why.
+- **Read:** `requirements.md`, `stories.json`, `screens/`.
+- **Write:** `cases.json`: `[{"id":"TC-001","criterion":"S-01.1","level":"unit|api|browser","steps":"","expected":""}]`. Cover wrong input, permissions, saved data, screen states and failures where they apply.
+- **Success:** every criterion has a case. Every must-have has one `api` or `browser` case that QA can run.
+- **Blocked:** a criterion that cannot be tested as written gets a case whose `expected` says what is unclear.

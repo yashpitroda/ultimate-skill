@@ -1,61 +1,57 @@
 ---
 name: feature
-description: Takes a feature in an existing product from request to prod, with approval before building and before prod. Use only when the user types /feature or explicitly asks to run the feature workflow. Not for bug questions, code review or ordinary coding requests.
+description: Takes a feature in an existing product from request to prod with separate agents and approval gates. Use only when the user types /feature or explicitly asks to run the feature workflow. Not for bug questions, code review or ordinary coding requests.
 license: MIT
-compatibility: Needs Claude Code (subagents) and git. Codex is untested.
+compatibility: Needs Claude Code, git and Python 3.9 or later. Unattended mode also needs GitHub Actions and the gh CLI.
 ---
 
 # Feature
 
-You coordinate. Only you talk to the user. Each **run** is a new general-purpose subagent with an empty context: read its file in `references/` (next to this file), and give the subagent that text plus the inputs it names. Never pass it your conversation or your reasoning.
+You talk to the user. `scripts/feature.py` (next to this file) decides every step and runs each agent with an empty context. Never do an agent's work yourself, edit `state.json`, or approve for the user. Below, `F` means `python3 <this folder>/scripts/feature.py`.
 
-`/feature <request>` starts a feature. `/feature` alone resumes one.
+| Type | Do |
+| --- | --- |
+| `/feature setup` | Setup, below |
+| `/feature <request>` | Intake, below |
+| `/feature` | `F status`, then ask which one to open |
+| `/feature <id>` | `F drive <id>` |
+| `/feature <id> <change>` | Say which approvals it will undo, confirm, then `F changes <id> "<change>"` |
 
-## Resume
+## Setup
 
-Look for `docs/features/*/state.json` in the working tree and on every `feature/*` branch (`git show <branch>:<path>`). Take the ones whose `status` is not `done`. One: switch to its branch and continue at its `step`. Several: ask which. None: say so and ask for a request. If an approval is missing, ask again; never assume it.
+Once per product. Never overwrite a file; show the difference and ask.
 
-## Files
+1. Read the code. Write `docs/architecture.md`: modules, conventions, reusable components, APIs, how to run and test. For a UI product, record colours, type and components in `docs/DESIGN.md`. For a new product, interview the user and write `docs/brief.md`.
+2. Copy `assets/feature.example.json` to `.claude/feature.json`. Fill commands from the project. Ask for any you cannot find; never invent one. Without int or rollback, say that nothing will be released. Without `health`, say there is no monitoring.
+3. Unattended (laptop closed): copy this whole folder to `.claude/skills/feature/` and `assets/feature.yml` to `.github/workflows/`, set `gates` to `pr` and `owners` to the user's GitHub login. List what the user must do: add the secrets, allow Actions to create pull requests, add setup and deploy steps to the workflow, protect `main`, create the `int` and `prod` environments for deploy secrets, and keep "Automatically delete head branches" off (a merged gate would delete the item's state).
+4. Show the changes and ask before committing to `main`.
 
-Everything is in `docs/features/<slug>/` on branch `feature/<slug>`: `state.json`, `page.md`, `mockups/`, `cases.md`, `report.md`, `evidence/`. Commit them as you go. No secrets or real user data in any of them.
+## Intake
 
-`state.json`, updated after every step:
+1. Read the relevant code and project rules. Ask only what the code cannot answer.
+2. Pick the size: `bug` (changes existing behaviour), `small` (one task, existing APIs), `large` (anything else). Name every sensitive area it touches: `auth`, `permissions`, `payments`, `personal-data`, `data-format`, `api`, `external-service`. When unsure, include it.
+3. Tell the user the path, why, and its approvals: Fix 1, Small 2, Full 4. They may choose a longer path, never a shorter one. Wait for yes.
+4. `F new "<request, including their answers>" --size <size> [--sensitive a,b] [--path full]`
+5. With `gates: chat`, run `F drive <id>`. With `gates: pr`, push the `feature/<id>` branch; GitHub takes over and the user can close the window.
 
-```json
-{
-  "status": "active | blocked | done",
-  "step": 1,
-  "branch": "feature/<slug>",
-  "request": "",
-  "commands": { "test": "", "run": "", "deploy_int": "", "deploy_prod": "", "smoke": "", "rollback": "" },
-  "int_url": "",
-  "rounds": { "review": 0, "test": 0 },
-  "stop1": { "approved": false, "date": "" },
-  "stop2": { "approved": false, "date": "", "commit": "" }
-}
-```
+## Driving
 
-## Steps
+`F drive <id>` can run for many minutes: start it in the background. It stops when it needs the user.
 
-1. **Understand.** If there are uncommitted changes, ask before doing anything. Create the branch, then `state.json`. Read the relevant code and the project's rules (`CLAUDE.md`, `AGENTS.md`, README, CI config). Find the commands above. Ask only what the code cannot answer. Ask for a missing command; never invent one. No int, or no rollback: say now that it will not be released. After step 5, run the tests, write `report.md`, set `status` to `blocked` with the reason, and stop.
-2. **Propose.** Write `page.md`, one page: problem, scope, left out, numbered criteria (`C1`, `C2`, ... including failure cases), screens, approach, code to reuse, risks, new dependencies, and every command that will run, including pushes, the int deploy and how the branch reaches `main`. Call out sign-in, permissions, payments, personal data, data migrations and new outside services. Draw changed screens as simple HTML files in `mockups/`.
+- **Gate:** show what it printed and the files it names. On yes, `F approve <id>`, then drive again. On a change, `F changes <id> "<their words>"`.
+- **Screens:** Claude Design needs the user. Tell them: run `/design` with `docs/features/<id>/design-brief.md`, pick a direction, refine, export each screen and state to `screens/` as `SC-01-error.html` or `.png`, and update `docs/DESIGN.md`. For customer-facing work, record who tried the prototype in `usability.md`, or "skipped, because". Then `F screens-done <id>`. In unattended mode, committing and pushing the screens is enough.
+- **Blocked:** show the problem and the choices. `F retry <id>` after they fix the cause.
+- **Release:** happens only after the last gate. After it, `F drive <id>` once a day checks health in chat mode.
 
-**Stop 1.** Show the page and ask the user to approve or correct it. End your turn. Write no product code and run no build before they approve.
+## The six agents
 
-3. **Write cases.** Run `references/qa-cases.md`. Save `cases.md`.
-4. **Build.** Run `references/build.md`.
-5. **Review.** Run `references/review.md` on the diff from `main`. Blocking findings: add 1 to `rounds.review`, send them to a new build run, review again.
-6. **Test.** Merge `main` into the branch, run the project's tests, deploy to int. Save the test output of that commit in `evidence/` and fill the unit cases from it. Then run `references/qa-test.md` for the API and browser cases. Save all rows to `report.md` with the tested commit ID. On a failure: add 1 to `rounds.test`, new build run, review the fix diff, redeploy to int, test all cases again.
+| Agent | Runs, each with its prompt in `references/` |
+| --- | --- |
+| Product | `product-write`, `product-check` |
+| Design | `design-brief`, `design-check` |
+| Architecture | `architecture-feasibility`, `architecture-plan`, `architecture-check` |
+| Development | `development-build`, `development-review`, `development-security` |
+| QA | `qa-cases`, `qa-test` |
+| Release | `release-final-review` |
 
-**Stop 2.** Only when every criterion passes with evidence from the tested commit. Give the report, the int address and the merge and prod commands. Ask the user to try int and approve prod. End your turn.
-
-7. **Release.** `git diff --quiet <stop2.commit> HEAD -- . ':!docs/features'` must succeed. Fast-forward `main` to the branch, deploy that commit to prod, run the smoke test. If `main` cannot fast-forward, go back to step 6. If the smoke test passes, set `status` to `done`. If it fails, run the rollback command, set `status` to `blocked`, and tell the user that `main` still holds the change. Record the result in `report.md` either way.
-
-## Rules
-
-- A criterion passes only with a screenshot, trace, response or test output from the tested commit. Otherwise it is "not tested". A skipped test is a failure.
-- A commit that changes anything outside `docs/features/` cancels the test results and the Stop 2 approval. Repeat step 6.
-- If the page turns out wrong, stop, show only what changes, and get Stop 1 again. Set `stop1.approved` to false.
-- After 3 rounds in review or in test, set `status` to `blocked` and send one message: the problem, what was tried, the choices.
-- A run that reports a blocker: solve it from the project, or ask the user. Do not guess.
-- Never deploy to prod without Stop 2, weaken a test to make it pass, or bypass a permission prompt.
+Whoever writes something never checks it. QA and Release run in a folder without the source code.
