@@ -1,0 +1,20 @@
+{
+  "name": "ultimate-skill",
+  "interface": {
+    "displayName": "Ultimate Skill"
+  },
+  "plugins": [
+    {
+      "name": "conventional-commit",
+      "source": {
+        "source": "local",
+        "path": "./plugins/conventional-commit"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

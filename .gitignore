@@ -1,0 +1,4 @@
+__pycache__/
+plugins/*/evals/results/
+.env
+.DS_Store
