@@ -13,9 +13,10 @@ on:
   repository_dispatch:
     types: [incident]                # your monitoring tool; client_payload.text
 permissions: {}
-# State-driven, so a replaced pending run loses nothing.
+# By default a newer waiting run replaces an older one, which would lose an incident's text.
 concurrency:
   group: feature
+  queue: max
 jobs:
   plan:   # scripts only: state and gates. Runs no agent, no project code, no deploy.
     runs-on: ubuntu-latest

@@ -6,6 +6,7 @@ Every step is: next() -> run/deploy/gate -> save. Nothing is kept in memory, so
 a crash or a repeated event just repeats the unfinished step. Standard library only.
 """
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import hashlib
@@ -17,6 +18,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: no lock, so do not run two commands at once there.
+    fcntl = None
 
 SKILL = Path(__file__).resolve().parent.parent
 CONFIG = ".claude/feature.json"
@@ -92,6 +98,36 @@ def git(*args, check=True):
     if check and result.returncode:
         raise Stop("git {} failed: {}".format(" ".join(args), result.stderr.strip()))
     return result.stdout.strip()
+
+
+@contextlib.contextmanager
+def lock():
+    """One command at a time per checkout: a run switches branches and resets the tree."""
+    with open(git("rev-parse", "--git-path", "feature.lock"), "w") as handle:
+        if fcntl:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another feature command is running in this checkout; wait for it to finish")
+        yield
+
+
+def keep(patch, name):
+    """Save discarded changes under .git, because the user may have edited a file during the run."""
+    if patch:
+        folder = Path(git("rev-parse", "--git-path", "feature-discarded"))
+        folder.mkdir(exist_ok=True)
+        file = folder / "{}-{}.patch".format(name, now().strftime("%Y%m%dT%H%M%S"))
+        file.write_bytes(patch)
+        print("discarded changes are kept in {}".format(file), flush=True)
+
+
+def fetch_main(main):
+    """Origin's main when there is one, so nobody else's pushed work is left out of a release."""
+    if "origin" not in git("remote").split():
+        return main
+    git("fetch", "-q", "origin", main)
+    return "origin/" + main
 
 
 def config():
@@ -217,6 +253,8 @@ def goto(state, step):
         step = "product-write" if "product-write" in steps and step in ("screens", "qa-cases") else "development-build"
     if step == "screens":
         state["screens_before"] = fingerprint(item_dir(state["id"]), ["screens"])
+    if state["path"] == "small" and steps.index(step) <= steps.index("gate1"):
+        state["tasks_done"] = {}  # its one task has no text of its own, so new requirements must rebuild it
     for gate in list(state["approvals"]):
         if gate in steps and steps.index(gate) >= steps.index(step):
             del state["approvals"][gate]
@@ -267,6 +305,14 @@ def next_action(state, others=None):
     if step == "merge":
         owner = int_owner(others or {}, state["id"])
         return ("wait", "int is held by " + owner) if owner else ("merge", "")
+    if step == "watch":
+        # A rollback undoes the newest release, so only that one may answer for prod.
+        for other, released in (others or {}).items():
+            if (other != state["id"] and released["step"] == "watch" and released["status"] == "active"
+                    and not released.get("paused") and released.get("released", "") > state.get("released", "")):
+                return "wait", "watching the newer release " + other
+    if step == "development-build" and current_task(state) is None:
+        return "skip", "nothing left to build"
     if step in ("deploy-int", "release", "watch"):
         return step, ""
     return "run", step
@@ -319,12 +365,9 @@ def check_plan(folder):
     for task in plan:
         need(task.get("difficulty") in ("simple", "normal", "hard"), task["id"] + ": bad difficulty", problems)
     done = set()
-    while True:
-        ready = {t for t, d in depends.items() if t not in done and set(d) <= done}
-        if not ready:
-            break
-        done |= ready
-    need(done == set(depends), "task dependencies loop or name an unknown task", problems)
+    for key, wanted in depends.items():  # tasks are built in the order listed
+        need(set(wanted) <= done, key + " depends on a task that is not listed before it", problems)
+        done.add(key)
     return problems
 
 
@@ -387,8 +430,8 @@ def check_output(run, folder):
             return check_verdict(folder / name)
         read_json(folder / name)
         return []
-    except (ValueError, KeyError, TypeError) as error:
-        return [str(error)]
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        return ["wrong structure: {}".format(error)]
 
 
 # --- running agents -------------------------------------------------------------
@@ -474,7 +517,7 @@ def run_agent(state, out):
     if run == "development-review" and tests:
         # Do not pay for a reviewer while the tests fail.
         passed, log = shell(tests)
-        discard()
+        discard(state)
         if not passed:
             result.update(ok=True, tests_failed=log)
             (out / "result.json").write_text(json.dumps(result))
@@ -483,7 +526,7 @@ def run_agent(state, out):
     if run == "test":
         done = shell(tests)
         result.update(passed=done[0], log=done[1])
-        discard()
+        discard(state)
         (out / "result.json").write_text(json.dumps(result))
         (out / "patch").write_text("")
         return result
@@ -503,6 +546,7 @@ def run_agent(state, out):
                 elif source.exists():
                     shutil.copy(source, work / folder / name)
             result["ok"], result["cost"], result["message"] = claude(prompt, model, turns, dollars, tools, work)
+            same_branch(state)
             for file in (work / folder).rglob("*"):
                 relative = file.relative_to(work).as_posix()
                 if file.is_file() and not file.is_symlink() and allowed(relative, run, folder):
@@ -510,6 +554,7 @@ def run_agent(state, out):
                     shutil.copy(file, relative)
     else:
         result["ok"], result["cost"], result["message"] = claude(prompt, model, turns, dollars, tools, ".")
+    same_branch(state)
     result["model"] = model
     git("add", "-A")
     patch = subprocess.run(["git", "diff", "--cached", "--binary", "--no-renames", result["base"]],
@@ -520,10 +565,19 @@ def run_agent(state, out):
     return result
 
 
-def discard():
-    """Drop whatever a test run left in a tree that was clean before it."""
-    git("checkout", "-q", "--", ".")
-    git("clean", "-fdq")
+def same_branch(state):
+    """Resetting any other branch would destroy its commits."""
+    if git("branch", "--show-current") != "feature/" + state["id"]:
+        raise Stop("the branch was switched during the run. Nothing was discarded; check `git status`.")
+
+
+def discard(state):
+    """Clear what a test run left in a tree that was clean before it."""
+    same_branch(state)
+    git("add", "-A")
+    keep(subprocess.run(["git", "diff", "--cached", "--binary"], capture_output=True, check=True).stdout,
+         state["id"] + "-test")
+    git("reset", "-q", "--hard")
 
 
 def shell(value):
@@ -553,7 +607,10 @@ def apply_run(state, out):
     """Check what the run changed before any of it is kept, then decide where to go."""
     result = json.loads((out / "result.json").read_text())
     run, folder = result["run"], item_dir(state["id"])
+    patch = out / "patch"
+    name = "{}-{}".format(state["id"], run)
     if run != state["step"] or result["base"] != git("rev-parse", "HEAD"):
+        keep(patch.read_bytes(), name)
         return "stale result ignored"
     state["picks"] = {}
     if run == "test":
@@ -572,20 +629,22 @@ def apply_run(state, out):
         fail(state, run, "Tests fail:\n" + result["tests_failed"], "development-build")
         return "tests failed"
     if not result["ok"]:
+        keep(patch.read_bytes(), name)
         fail(state, run, result["message"])
         return "agent failed"
-    patch = out / "patch"
     if patch.stat().st_size:
         # --no-renames keeps one path per line; a symlink could point a later write anywhere.
         names = git("apply", "--numstat", str(patch.resolve())).splitlines()
         paths = [line.split("\t", 2)[2] for line in names]
         bad = [p for p in paths if not allowed(p, run, folder, config().get("protected", []))]
         if bad or re.search(rb"^new (file )?mode 120000", patch.read_bytes(), re.M):
+            keep(patch.read_bytes(), name)
             fail(state, run, "Changed files it may not write: " + ", ".join(bad or ["a symlink"]))
             return "patch rejected"
         git("apply", "--index", "--whitespace=nowarn", str(patch.resolve()))
     problems = check_output(run, folder)
     if problems:
+        keep(patch.read_bytes(), name)
         git("reset", "-q", "--hard", "HEAD")
         fail(state, run, "Output is invalid: " + "; ".join(problems[:10]))
         return "output invalid"
@@ -631,7 +690,7 @@ def upgrade_path(state):
     if state["path"] == "full" or not patterns:
         return
     changed = git("diff", "--name-only", config()["main"] + "...HEAD").splitlines()
-    hit = [f for f in changed if any(fnmatch.fnmatch(f, p) for p in patterns)]
+    hit = [f for f in changed if any(fnmatch.fnmatch(f.lower(), p.lower()) for p in patterns)]
     if hit:
         state.update(path="full", step="product-write", approvals={}, sensitive=state["sensitive"] + ["data-format"],
                      feedback="Now on the Full path: these sensitive files changed: " + ", ".join(hit))
@@ -653,9 +712,9 @@ def route_report(state, folder):
     # Earliest cause first: a wrong requirement makes the other failures noise.
     order = ["requirement", "design", "architecture", "test", "security", "implementation", "external", "environment"]
     kind = min((r.get("defect") if r.get("defect") in order else "implementation" for r in bad), key=order.index)
-    back = DEFECTS[kind]
-    state["fixing"] = back == "development-build"
-    fail(state, "qa-test", "\n".join("{}: {}".format(r.get("case"), r.get("detail", kind)) for r in bad), back)
+    fail(state, "qa-test", "\n".join("{}: {}".format(r.get("case"), r.get("detail", kind)) for r in bad), DEFECTS[kind])
+    # Read after fail(): the short paths send most defects to the builder.
+    state["fixing"] = state["step"] == "development-build"
 
 
 # --- gates, deploys, release ------------------------------------------------------
@@ -673,6 +732,7 @@ def summary(state):
         report = read_json(folder / "report.json")
         lines += ["## Results on int ({})".format(state.get("tested_commit", "")[:8]), ""]
         lines += ["- {}: {}".format(r.get("case"), r.get("result")) for r in report["results"]]
+        lines += ["", "## Code changed", "", git("diff", "--stat", config()["main"] + "...HEAD", "--", ".", ":!" + ITEMS)]
         lines += ["", "int: " + config().get("int_url", ""),
                   "Approving runs: " + config()["commands"].get("deploy_prod", "")]
         if not config()["commands"].get("health"):
@@ -708,6 +768,8 @@ def request_changes(state, text):
         state.update(fixing=False, feedback="The user added: " + text, approvals={}, tasks_done={},
                      step=STEPS[state["path"]][0])
         return
+    if gate == "gate3":
+        state["request"] += "\nAlso: " + text  # QA writes its cases after the planner has used up the feedback
     state["fixing"] = gate == "gate4"
     state["feedback"] = "The user asked for changes: " + text
     goto(state, back[gate])
@@ -728,11 +790,11 @@ def merge_main(state):
         block(state, "Built and reviewed, but cannot release: no {} command.".format(", ".join(missing)))
         return
     main = config()["main"]
-    upstream = "origin/" + main if git("rev-parse", "--verify", "-q", "origin/" + main, check=False) else main
-    if subprocess.run(["git", "merge", "--no-edit", "-q", upstream], capture_output=True).returncode:
-        git("merge", "--abort", check=False)
-        block(state, "Merge conflict with {}. Resolve it on feature/{}.".format(main, state["id"]))
-        return
+    for ref in (main, fetch_main(main)):  # a chat release may not be pushed yet, so local main counts too
+        if subprocess.run(["git", "merge", "--no-edit", "-q", ref], capture_output=True).returncode:
+            git("merge", "--abort", check=False)
+            block(state, "Merge conflict with {}. Resolve it on feature/{}.".format(ref, state["id"]))
+            return
     state["holds_int"] = True
     advance(state)
 
@@ -753,12 +815,11 @@ def release(state):
     cfg = config()
     main = cfg["main"]
     branch = git("branch", "--show-current")
-    if cfg["gates"] == "chat":
-        target = "HEAD"
-    else:
-        git("fetch", "-q", "origin", main)
-        target = "origin/" + main
-    if git("diff", "--name-only", state["tested_commit"], target, "--", ".", ":!" + ITEMS):
+    upstream = fetch_main(main)
+    chat = cfg["gates"] == "chat"
+    target = "HEAD" if chat else upstream
+    if (git("diff", "--name-only", state["tested_commit"], target, "--", ".", ":!" + ITEMS)
+            or chat and git("diff", "--name-only", "HEAD..." + upstream, "--", ".", ":!" + ITEMS)):
         state["feedback"] = "What would be released differs from what was tested, so it is tested again."
         goto(state, "merge")
         return
@@ -782,6 +843,7 @@ def release(state):
     git("switch", "-q", branch)
     state["holds_int"] = False
     hours = 24 if state["path"] == "fix" else 24 * 7
+    state["released"] = now().isoformat()
     state["watch_until"] = (now() + datetime.timedelta(hours=hours)).isoformat()
     advance(state)
 
@@ -795,8 +857,8 @@ def watch(state):
     ok, log = command("health")
     if not ok:
         rolled, back_log = command("rollback")
-        block(state, "Health check failed after release; rollback {}.\n{}".format(
-            "succeeded" if rolled else "ALSO FAILED: " + back_log, log))
+        block(state, "Health check failed after release; rollback {}. {} still holds the change.\n{}".format(
+            "succeeded" if rolled else "ALSO FAILED: " + back_log, config()["main"], log))
         return "Production broke after releasing {}: {}".format(state["id"], log[-500:])
     if now() >= datetime.datetime.fromisoformat(state["watch_until"]):
         state["status"] = "done"
@@ -866,6 +928,7 @@ def open_gate(state):
             return "changes requested"
     if data["state"] == "MERGED":
         if data["mergedBy"]["login"] not in owner:
+            state["pr"] = {}  # a retry opens a new one
             block(state, "Gate merged by someone who is not an owner: " + data["mergedBy"]["login"])
             return "blocked"
         state["pr"] = {}
@@ -876,6 +939,7 @@ def open_gate(state):
             git("merge", "--no-edit", "-q", "-X", "ours", "origin/" + config()["main"])
         return "approved"
     if data["state"] == "CLOSED":
+        state["pr"] = {}
         block(state, "The gate pull request was closed without merging.")
         return "blocked"
     return "waiting for " + opened["url"]
@@ -885,7 +949,7 @@ def over_budget(state):
     spent = sum(c["usd"] for c in state["cost"])
     budget = config().get("max_usd", 90)
     if spent >= budget and state["status"] == "active" and state["step"] not in ("release", "watch"):
-        block(state, "Spent ${:.2f}, over the ${} limit.".format(spent, budget))
+        block(state, "Spent ${:.2f}, over the ${} limit. Raise `max_usd` on main before a retry.".format(spent, budget))
 
 
 def step(state, others, out=None):
@@ -895,13 +959,9 @@ def step(state, others, out=None):
     kind, detail = next_action(state, others)
     message, again = detail, True
     if kind == "run":
-        if detail == "development-build" and current_task(state) is None:
-            state["step"] = "development-review"
-            advance(state)
-        else:
-            with tempfile.TemporaryDirectory() as temp:
-                run_agent(state, Path(out or temp))
-                message = apply_run(state, Path(out or temp))
+        with tempfile.TemporaryDirectory() as temp:
+            run_agent(state, Path(out or temp))
+            message = apply_run(state, Path(out or temp))
     elif kind == "gate":
         if detail == "gate4":
             (item_dir(state["id"]) / "release-report.md").write_text(summary(state) + "\n")
@@ -911,6 +971,8 @@ def step(state, others, out=None):
         else:
             message, again = summary(state), False
     elif kind == "skip":
+        if state["step"] == "development-build":
+            state["step"] = "development-review"  # nothing new to review either
         advance(state)
     elif kind == "screens":
         problems = screen_problems(state)
@@ -935,6 +997,7 @@ def step(state, others, out=None):
         if incident:
             save(state, "incident")
             new_item(incident, "bug", state["sensitive"])
+            git("switch", "-q", "feature/" + state["id"])  # the caller still saves this item
             return False, incident
     else:
         again = False
@@ -979,7 +1042,11 @@ def main(argv=None):
         part.add_argument("--dir", required=True)
     args = parser.parse_args(argv)
     os.chdir(git("rev-parse", "--show-toplevel"))
+    with contextlib.nullcontext() if args.cmd == "status" else lock():
+        dispatch(args)
 
+
+def dispatch(args):
     if args.cmd == "new":
         state = new_item(args.request, args.size, [s for s in args.sensitive.split(",") if s], args.path)
         print("{} on the {} path".format(state["id"], state["path"]))
@@ -1013,6 +1080,9 @@ def main(argv=None):
             git("add", "-A", str(item_dir(args.id)), "docs")
             advance(state)
         elif args.cmd == "retry":
+            steps = STEPS[state["path"]]
+            if state["status"] == "blocked" and steps.index(state["step"]) > steps.index("merge"):
+                goto(state, "merge")  # it lost int, and prod may have been rolled back
             state.update(status="active", rounds={}, picks={})
         else:
             state["paused"] = args.cmd == "pause"

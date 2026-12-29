@@ -36,12 +36,12 @@ Once per product. Never overwrite a file; show the difference and ask.
 
 ## Driving
 
-`F drive <id>` can run for many minutes: start it in the background. It stops when it needs the user.
+`F drive <id>` can run for many minutes: start it in the background. It stops when it needs the user. Tell them not to edit files or switch branches in this checkout meanwhile; `git worktree add` gives them a second one. Changes a run throws away are kept in `.git/feature-discarded/`.
 
 - **Gate:** show what it printed and the files it names. On yes, `F approve <id>`, then drive again. On a change, `F changes <id> "<their words>"`.
 - **Screens:** Claude Design needs the user. Tell them: run `/design` with `docs/features/<id>/design-brief.md`, pick a direction, refine, export each screen and state to `screens/` as `SC-01-error.html` or `.png`, and update `docs/DESIGN.md`. For customer-facing work, record who tried the prototype in `usability.md`, or "skipped, because". Then `F screens-done <id>`. In unattended mode, committing and pushing the screens is enough.
-- **Blocked:** show the problem and the choices. `F retry <id>` after they fix the cause.
-- **Release:** happens only after the last gate. After it, `F drive <id>` once a day checks health in chat mode.
+- **Blocked:** show the problem and the choices. `F retry <id>` after they fix the cause. After int or prod it tests again and asks for the last approval again.
+- **Release:** happens only after the last gate. After it, `F drive <id>` once a day checks health in chat mode. Chat mode merges into the local `main` only: offer to push it.
 
 ## The six agents
 

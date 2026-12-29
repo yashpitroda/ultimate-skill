@@ -180,6 +180,152 @@ class EngineTest(unittest.TestCase):
             feature.apply_run(state, Path(out))
             self.assertEqual(feature.apply_run(state, Path(out)), "stale result ignored")
 
+    def agent(self, before):
+        """The fake agent, with something else happening in the checkout first."""
+        path = self.repo.parent / "agent.py"
+        path.write_text("#!{}\nimport runpy, subprocess\n{}\nrunpy.run_path({!r}, run_name='__main__')\n".format(
+            sys.executable, before, str(ROOT / "tests/fake_claude.py")))
+        path.chmod(0o755)
+        os.environ["FEATURE_CLAUDE"] = str(path)
+
+    def head(self, ref):
+        return subprocess.run(["git", "rev-parse", ref], capture_output=True, text=True).stdout
+
+    def test_a_user_edit_during_a_rejected_run_is_kept(self):
+        self.run_cli("new", "do it", "--size", "small")
+        self.agent("open('notes.txt', 'w').write('my words')")
+        self.run_cli("drive", "do-it")
+        kept = list(Path(".git/feature-discarded").glob("*.patch"))
+        self.assertTrue(any("my words" in p.read_text() for p in kept))
+
+    def test_leftovers_of_a_test_run_are_kept(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        Path("notes.txt").write_text("my words")
+        feature.discard(self.state())
+        self.assertFalse(Path("notes.txt").exists())
+        self.assertIn("my words", next(Path(".git/feature-discarded").glob("*.patch")).read_text())
+
+    def test_switching_branch_during_a_run_resets_nothing(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("new", "other thing", "--size", "bug")
+        before = self.head("feature/other-thing")
+        self.agent("subprocess.run(['git', 'switch', '-q', 'feature/other-thing'])")
+        with self.assertRaises(feature.Stop):
+            self.run_cli("drive", "do-it")
+        self.assertEqual(self.head("feature/other-thing"), before)
+
+    def test_two_commands_cannot_run_at_once(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        with feature.lock(), self.assertRaises(feature.Stop):
+            self.run_cli("pause", "do-it")
+        self.run_cli("pause", "do-it")
+
+    def test_output_with_the_wrong_structure_is_rejected(self):
+        self.run_cli("new", "do it", "--size", "small")
+        folder = feature.item_dir("do-it")
+        (folder / "stories.json").write_text('{"stories": []}')
+        self.assertTrue(feature.check_output("product-write", folder))
+
+    def test_plan_must_list_tasks_in_order(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        folder = feature.item_dir("do-it")
+        first = {"id": "T-001", "criteria": ["S-01.1"], "depends": [], "difficulty": "normal"}
+        second = {"id": "T-002", "depends": ["T-001"], "difficulty": "normal"}
+        for plan, good in (([first, second], True), ([second, first], False),
+                           ([dict(first, depends=["T-002"]), second], False)):
+            (folder / "plan.json").write_text(json.dumps({"tasks": plan}))
+            self.assertEqual(not feature.check_plan(folder), good, plan)
+
+    def test_a_defect_on_a_short_path_gives_the_builder_work(self):
+        for size, defect in (("bug", "test"), ("bug", "requirement"), ("small", "requirement")):
+            with self.subTest(size=size, defect=defect):
+                name = "{} {}".format(size, defect)
+                git("switch", "-q", "main")
+                self.run_cli("new", name, "--size", size)
+                state = self.state(name.replace(" ", "-"))
+                folder = feature.item_dir(state["id"])
+                (folder / "cases.json").write_text('[{"id": "TC-001", "level": "api"}]')
+                (folder / "report.json").write_text(json.dumps(
+                    {"results": [{"case": "TC-001", "result": "fail", "defect": defect}]}))
+                state.update(step="qa-test", tasks_done={"T-001": feature.task_print(feature.tasks(folder, size)[0])})
+                feature.route_report(state, folder)
+                self.assertIsNotNone(feature.current_task(state))
+                git("add", "-A")
+                git("commit", "-q", "-m", "x")
+
+    def test_a_plan_change_request_reaches_the_test_cases(self):
+        self.run_cli("new", "do it", "--size", "large")
+        state = self.state()
+        state["step"] = "gate3"
+        feature.request_changes(state, "test expired cards")
+        state["feedback"] = ""
+        self.assertIn("expired cards", feature.prompt_for("qa-cases", state, feature.item_dir("do-it")))
+
+    def test_retry_after_int_or_prod_tests_again(self):
+        self.configure(health="false")
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        self.run_cli("approve", "do-it")
+        self.run_cli("drive", "do-it")
+        self.run_cli("retry", "do-it")
+        self.assertEqual((self.state()["step"], self.state()["approvals"]), ("merge", {}))
+
+    def test_an_outage_rolls_back_only_the_newest_release(self):
+        for item, released in (("a one", "2026-01-01"), ("b two", "2026-01-02")):
+            git("switch", "-q", "main")
+            self.run_cli("new", item, "--size", "bug")
+            state = self.state(item.replace(" ", "-"))
+            state.update(step="watch", released=released, watch_until="2099-01-01T00:00:00+00:00")
+            feature.save(state, "released")
+        git("switch", "-q", "main")
+        # Broken until the rollback has run.
+        self.configure(health="grep -q rollback " + str(self.deploys))
+        self.run_cli("tick", "--phase", "prod")
+        self.run_cli("tick", "--phase", "prod")
+        self.assertEqual(self.deployed(), ["rollback"])
+        found = feature.items()
+        self.assertEqual((found["a-one"]["status"], found["b-two"]["status"]), ("active", "blocked"))
+        self.assertEqual(len(found), 3)
+
+    def test_work_pushed_by_others_is_tested_and_released(self):
+        origin, mate = str(self.repo.parent / "origin.git"), self.repo.parent / "mate"
+        git("init", "-q", "--bare", "-b", "main", origin)
+        git("remote", "add", "origin", origin)
+        git("push", "-q", "-u", "origin", "main")
+        git("clone", "-q", origin, str(mate))
+
+        def push(name):
+            (mate / name).write_text("x")
+            git("-C", str(mate), "add", "-A")
+            git("-C", str(mate), "commit", "-q", "-m", name)
+            git("-C", str(mate), "push", "-q")
+
+        self.run_cli("new", "do it", "--size", "bug")
+        push("before.txt")
+        self.run_cli("drive", "do-it")
+        self.run_cli("approve", "do-it")
+        push("after.txt")
+        self.run_cli("drive", "do-it")
+        self.assertEqual((self.state()["step"], self.deployed()), ("gate4", ["int", "int"]))
+        self.run_cli("approve", "do-it")
+        self.run_cli("drive", "do-it")
+        self.assertEqual(self.deployed(), ["int", "int", "prod"])
+        files = subprocess.run(["git", "ls-tree", "--name-only", "main"], capture_output=True, text=True).stdout.split()
+        self.assertTrue({"before.txt", "after.txt", "app.txt"} <= set(files), files)
+
+    def test_sensitive_paths_ignore_case(self):
+        os.environ["FAKE"] = "pay"
+        with mock.patch.object(feature, "config", lambda: dict(
+                json.loads(Path(".claude/feature.json").read_text()), main="main", gates="chat",
+                sensitive_paths=["PAYMENTS/*"])):
+            self.run_cli("new", "do it", "--size", "bug")
+            self.run_cli("drive", "do-it")
+        self.assertEqual(self.state()["path"], "full")
+
+    def test_release_gate_lists_the_changed_files(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        self.assertIn("app.txt", self.run_cli("drive", "do-it"))
+
     def test_tick_names_one_run(self):
         self.run_cli("new", "do it", "--size", "bug")
         self.assertIn("run next: do-it", self.run_cli("tick"))
@@ -331,6 +477,8 @@ class UnattendedTest(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.item()["status"], "blocked")
         self.assertEqual(self.deployed(), [])
+        self.cli("retry", "do-it")
+        self.assertEqual(self.until_gate("gate1")["pr"]["url"], "pr-3")
 
 
 if __name__ == "__main__":

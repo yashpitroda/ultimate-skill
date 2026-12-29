@@ -30,5 +30,6 @@ Built 2026-12-29. Design: [ai-product-workflow.md](../../ai-product-workflow.md)
 ## Limits
 
 - QA and Release run in a folder without source code and get no file rule for other folders. A shell command could still reach outside; this is not a sandbox.
-- Unattended, the job that deploys also runs the project's tests on agent-written code, with deploy secrets in its environment.
+- The build agent has an unrestricted shell. In chat mode that is your account: its prompt forbids deploying, but nothing stops it. Tests on agent-written code can read the Claude token.
+- Deploy commands come from `main`, but the scripts they call come from the feature branch. List those scripts in `protected`.
 - Gate merges count only from the logins in `owners`.
