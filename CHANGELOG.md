@@ -9,6 +9,10 @@ Entries are grouped by plugin and version.
 - Fixed: an outage rolls back only the newest release, and no longer stops the unattended prod job.
 - Fixed: work others pushed to `main` is now included and tested before a chat-mode release.
 - Fixed: defects on the Fix and Small paths always reach the builder; output with a wrong structure is retried instead of crashing; tasks must be listed after the ones they depend on.
+- Fixed: a task already covered by an earlier one goes to review instead of blocking the feature.
+- Fixed: weak test evidence goes back to QA instead of the builder.
+- Fixed: code and security reviews no longer fail because int evidence does not exist yet.
+- Added: the `qa_tools` setting lists extra tools QA may use, for command-line and library products.
 - Changed: Gate 4 lists the changed files. Copy `feature.yml` again: waiting incident reports are no longer replaced.
 
 ## feature 0.2.0 (unreleased)
