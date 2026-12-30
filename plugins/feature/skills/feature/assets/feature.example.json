@@ -5,6 +5,7 @@
   "commands": {
     "test": "",
     "deploy_int": "",
+    "rollback_int": "",
     "deploy_prod": "",
     "smoke": "",
     "rollback": "",

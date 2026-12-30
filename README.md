@@ -69,7 +69,8 @@ Six agents (Product, Design, Architecture, Development, QA and Release) do the w
 
 - Claude Code, git, and Python 3.9 or later
 - macOS or Linux. On Windows, nothing stops two commands from running at once in the same checkout.
-- Commands that test, deploy to `int` and `prod`, smoke-test and roll back your product. Without them it builds and reviews, but does not release.
+- Commands that test, deploy to `int` and `prod`, smoke-test and roll back your product, on both `int` and `prod`. Without them it builds and reviews, but does not release.
+- One earlier deployment on `int`, because the rollback is rehearsed there before QA tests
 - For unattended mode: GitHub Actions and the `gh` CLI
 
 ### Set up
@@ -100,7 +101,7 @@ Risk decides the path. You can choose a longer one, never a shorter one.
 | Small | One task using existing APIs | Scope, release |
 | Full | Anything larger, or touching a sensitive area such as sign-in, payments or personal data | Scope, design, plan, release |
 
-After a release, a `health` command is checked for 24 hours (Fix) or 7 days. A failed check rolls back and opens an incident. By default the check runs only when you continue the feature, so do that daily, or use unattended mode.
+After a release, a `health` command is checked for 24 hours (Fix) or 7 days. If it fails three times within about two minutes, the release is rolled back and an incident opens. By default the check runs only when you continue the feature, so do that daily, or use unattended mode.
 
 ### Settings
 
@@ -111,7 +112,7 @@ All settings are in `.claude/feature.json`. Start from [the example](plugins/fea
 | `main` | Your main branch |
 | `gates` | `chat` to approve in the conversation, `pr` to approve by merging pull requests in unattended mode |
 | `owners` | GitHub logins whose merges count as approval |
-| `commands` | `test`, `deploy_int`, `deploy_prod`, `smoke`, `rollback` and `health` |
+| `commands` | `test`, `deploy_int`, `rollback_int`, `deploy_prod`, `smoke`, `rollback` and `health`. `rollback_int` restores the previous build on `int`; `rollback` does so on prod. |
 | `int_url` | Address of the `int` environment that QA tests |
 | `qa_tools` | Extra tools QA may use, such as `Bash(python3 *)` for a command-line product |
 | `sensitive_paths` | File patterns that move a feature to the Full path. Add your own, such as `*billing*`. |
@@ -162,7 +163,7 @@ Restart Claude Code after an update. Changes are listed in [CHANGELOG.md](CHANGE
 | `uncommitted changes; commit or stash them first` | Commit or stash your work, then start the feature again |
 | `another feature command is running in this checkout` | Wait for it, or use a second checkout with `git worktree add` |
 | `cannot release: no ... command` | Add the command to `.claude/feature.json` on `main`, then ask to retry |
-| `Spent $..., over the $... limit` | Raise `max_usd` on `main`, then ask to retry |
+| `Spent $..., over the $... limit` | Raise `max_usd` on `main`, push it if you have a remote, then ask to retry |
 
 If an edit you made during a run is missing, look in `.git/feature-discarded/`.
 

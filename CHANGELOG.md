@@ -2,6 +2,15 @@
 
 Entries are grouped by plugin and version.
 
+## feature 0.3.0 (unreleased)
+
+- **Action needed:** add a `rollback_int` command that restores the previous build on int. Nothing is released without it.
+- Added: the rollback is rehearsed on int before QA tests, and Gate 4 shows the result. A failed rehearsal stops the feature.
+- Fixed: a check that writes nothing can no longer pass on files from an earlier round, and a QA report must name the commit under test.
+- Fixed: the spending limit stops only agent runs, so finished work can still be approved and released.
+- Fixed: a crashed agent reports its exit code and error, and the next try still gets the findings to fix. Its unknown cost counts as the run's full limit.
+- Fixed: a failed health check is repeated twice before prod is rolled back.
+
 ## feature 0.2.1 (unreleased)
 
 - Fixed: files edited during a run could be lost, and switching branches during a run could overwrite the other branch. Discarded changes are now kept, and only one command runs per checkout.

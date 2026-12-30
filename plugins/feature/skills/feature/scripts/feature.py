@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -82,7 +83,9 @@ DEFECTS = {"implementation": "development-build", "security": "development-build
            "test": "qa-cases", "environment": "deploy-int", "external": "deploy-int"}
 # Which unattended job may carry out each kind of step. Each job holds only its own secrets.
 PHASES = {"plan": ("gate", "skip", "screens", "merge"), "int": ("deploy-int",), "prod": ("release", "watch")}
-REQUIRED = ["test", "deploy_int", "deploy_prod", "smoke", "rollback"]
+REQUIRED = ["test", "deploy_int", "rollback_int", "deploy_prod", "smoke", "rollback"]
+# Seconds before each re-check of a failed health command: one network drop must not undo a release.
+HEALTH_WAITS = (30, 90)
 
 
 class Stop(Exception):
@@ -399,9 +402,13 @@ def check_verdict(path):
     return [] if data.get("verdict") in ("pass", "fail") else [path.name + ": verdict must be pass or fail"]
 
 
-def check_report(folder):
+def check_report(folder, commit):
     problems = []
-    rows = {r.get("case"): r for r in read_json(folder / "report.json")["results"]}
+    report = read_json(folder / "report.json")
+    named = str(report.get("commit") or "")
+    need(len(named) >= 7 and commit.startswith(named),
+         "report.json names commit {!r}, but {} is under test".format(named, commit), problems)
+    rows = {r.get("case"): r for r in report["results"]}
     for case in read_json(folder / "cases.json"):
         if case["level"] == "unit":
             continue
@@ -412,13 +419,13 @@ def check_report(folder):
     return problems
 
 
-def check_output(run, folder):
+def check_output(run, folder, commit=""):
     checks = {
         "product-write": lambda: check_stories(folder),
         "design-brief": lambda: check_brief(folder),
         "architecture-plan": lambda: check_plan(folder),
         "qa-cases": lambda: check_cases(folder),
-        "qa-test": lambda: check_report(folder),
+        "qa-test": lambda: check_report(folder, commit),
     }
     try:
         if run in checks:
@@ -497,12 +504,21 @@ def claude(prompt, model, turns, dollars, tools, cwd):
                "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "dontAsk",
                "--allowedTools", tools, "--no-session-persistence", "--output-format", "json"]
     env = clean_env()
+    # A crash hides what the agent spent, so its whole limit is counted.
+    unknown = " Its cost is unknown, so its ${} limit was counted.".format(dollars)
     try:
         done = subprocess.run(command, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=3600)
+    except subprocess.TimeoutExpired:
+        return False, dollars, "The agent timed out after 60 minutes." + unknown
+    except OSError as error:
+        return False, 0, "The agent could not start: {}".format(error)
+    try:
         data = json.loads(done.stdout)
-    except (subprocess.TimeoutExpired, ValueError, OSError) as error:
-        return False, 0, "agent did not finish: {}".format(error)
-    return not data.get("is_error"), data.get("total_cost_usd", 0), str(data.get("result", ""))[:2000]
+    except ValueError:
+        return False, dollars, "The agent crashed with exit code {}.{}\n{}".format(
+            done.returncode, unknown, (done.stderr.strip() or done.stdout.strip())[-1000:])
+    message = data.get("result") or data.get("subtype") or ""
+    return not data.get("is_error"), data.get("total_cost_usd", 0), str(message)[:2000]
 
 
 def run_agent(state, out):
@@ -538,6 +554,7 @@ def run_agent(state, out):
         # Without an allow rule, file tools work only inside the working folder.
         tools = tools.replace("Read,Glob,Grep,", "")
     prompt = prompt_for(run, state, folder)
+    earlier = earlier_output(run, folder)
     if run in ISOLATED:
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
@@ -558,6 +575,9 @@ def run_agent(state, out):
     else:
         result["ok"], result["cost"], result["message"] = claude(prompt, model, turns, dollars, tools, ".")
     same_branch(state)
+    for file, written in earlier.items():
+        if file.exists() and file.stat().st_mtime_ns == written:
+            file.unlink()
     result["model"] = model
     git("add", "-A")
     patch = subprocess.run(["git", "diff", "--cached", "--binary", "--no-renames", result["base"]],
@@ -566,6 +586,17 @@ def run_agent(state, out):
     (out / "result.json").write_text(json.dumps(result))
     git("reset", "-q", "--hard", result["base"])
     return result
+
+
+def earlier_output(run, folder):
+    """What an earlier round of this check left. Unless rewritten, it proves nothing about this round."""
+    files = []
+    if run in VERDICTS:
+        files = [folder / RUNS[run][4][0]]
+    elif run == "qa-test":
+        files = [folder / "report.json", *(folder / "evidence").rglob("*")]
+    # unit.txt is this round's test log, written by the engine.
+    return {f: f.stat().st_mtime_ns for f in files if f.is_file() and f != folder / "evidence/unit.txt"}
 
 
 def same_branch(state):
@@ -633,8 +664,10 @@ def apply_run(state, out):
         return "tests failed"
     if not result["ok"]:
         keep(patch.read_bytes(), name)
+        findings = state["feedback"]
         fail(state, run, result["message"])
-        return "agent failed"
+        state["feedback"] = findings  # the next try still has to fix these, not the crash
+        return "agent failed: " + result["message"]
     if patch.stat().st_size:
         # --no-renames keeps one path per line; a symlink could point a later write anywhere.
         names = git("apply", "--numstat", str(patch.resolve())).splitlines()
@@ -645,7 +678,7 @@ def apply_run(state, out):
             fail(state, run, "Changed files it may not write: " + ", ".join(bad or ["a symlink"]))
             return "patch rejected"
         git("apply", "--index", "--whitespace=nowarn", str(patch.resolve()))
-    problems = check_output(run, folder)
+    problems = check_output(run, folder, state.get("tested_commit", ""))
     if problems:
         keep(patch.read_bytes(), name)
         git("reset", "-q", "--hard", "HEAD")
@@ -742,6 +775,8 @@ def summary(state):
         lines += ["## Results on int ({})".format(state.get("tested_commit", "")[:8]), ""]
         lines += ["- {}: {}".format(r.get("case"), r.get("result")) for r in report["results"]]
         lines += ["", "## Code changed", "", git("diff", "--stat", config()["main"] + "...HEAD", "--", ".", ":!" + ITEMS)]
+        rehearsed = state.get("rehearsed_commit") == state.get("tested_commit")
+        lines += ["", "Rollback rehearsed on int: " + ("yes" if rehearsed else "**NO**")]
         lines += ["", "int: " + config().get("int_url", ""),
                   "Approving runs: " + config()["commands"].get("deploy_prod", "")]
         if not config()["commands"].get("health"):
@@ -809,11 +844,19 @@ def merge_main(state):
 
 
 def deploy_int(state):
-    ok, log = command("deploy_int")
-    if ok:
-        advance(state)
-    else:
-        fail(state, "deploy-int", "int deploy failed:\n" + log)
+    """Deploy, rehearse the rollback, deploy again: QA then tests what a rehearsed rollback left behind."""
+    for name in ("deploy_int", "rollback_int", "deploy_int"):
+        ok, log = command(name)
+        if not ok and name == "rollback_int":
+            # Trying again would roll back to the build just deployed, which proves nothing.
+            block(state, "The rollback rehearsal on int failed. Fix `rollback_int` and put the previous build "
+                         "back on int before a retry.\n" + log)
+            return
+        if not ok:
+            fail(state, "deploy-int", "int deploy failed:\n" + log)
+            return
+    state["rehearsed_commit"] = state["tested_commit"]
+    advance(state)
 
 
 def release(state):
@@ -864,10 +907,15 @@ def watch(state):
         state["note"] = "Released without monitoring: no health command."
         return None
     ok, log = command("health")
+    for wait in HEALTH_WAITS:
+        if ok:
+            break
+        time.sleep(wait)
+        ok, log = command("health")
     if not ok:
         rolled, back_log = command("rollback")
-        block(state, "Health check failed after release; rollback {}. {} still holds the change.\n{}".format(
-            "succeeded" if rolled else "ALSO FAILED: " + back_log, config()["main"], log))
+        block(state, "Health check failed {} times after release; rollback {}. {} still holds the change.\n{}".format(
+            len(HEALTH_WAITS) + 1, "succeeded" if rolled else "ALSO FAILED: " + back_log, config()["main"], log))
         return "Production broke after releasing {}: {}".format(state["id"], log[-500:])
     if now() >= datetime.datetime.fromisoformat(state["watch_until"]):
         state["status"] = "done"
@@ -955,10 +1003,12 @@ def open_gate(state):
 
 
 def over_budget(state):
+    """Stop before an agent run. Gates, tests and deploys cost nothing, so finished work can still ship."""
     spent = sum(c["usd"] for c in state["cost"])
     budget = config().get("max_usd", 90)
-    if spent >= budget and state["status"] == "active" and state["step"] not in ("release", "watch"):
-        block(state, "Spent ${:.2f}, over the ${} limit. Raise `max_usd` on main before a retry.".format(spent, budget))
+    if spent >= budget and state["status"] == "active" and state["step"] in RUNS:
+        block(state, "Spent ${:.2f}, over the ${} limit. Raise `max_usd` on main, and push it if there is "
+                     "a remote, before a retry.".format(spent, budget))
 
 
 def step(state, others, out=None):

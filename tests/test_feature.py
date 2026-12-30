@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "plugins/feature/skills/feature/scripts"))
 import feature  # noqa: E402
 
+INT = ["int", "rollback-int", "int"]  # deployed, rollback rehearsed, deployed again
+
 
 def git(*args):
     subprocess.run(["git", *args], check=True, capture_output=True)
@@ -28,9 +30,9 @@ class EngineTest(unittest.TestCase):
         env = {"FEATURE_CLAUDE": str(ROOT / "tests/fake_claude.py"), "FAKE_LOG": str(self.log), "FAKE": "",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                "GIT_COMMITTER_EMAIL": "t@t", "CI": "", "GITHUB_OUTPUT": ""}
-        patch = mock.patch.dict(os.environ, env)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.dict(os.environ, env), mock.patch.object(feature, "HEALTH_WAITS", (0, 0))):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.repo = base / "repo"
         self.repo.mkdir()
         os.chdir(self.repo)
@@ -41,7 +43,7 @@ class EngineTest(unittest.TestCase):
     def configure(self, **commands):
         record = "echo {} >> " + str(self.deploys)
         base = {"test": "true", "deploy_int": record.format("int"), "deploy_prod": record.format("prod"),
-                "smoke": "true", "rollback": record.format("rollback")}
+                "smoke": "true", "rollback": record.format("rollback"), "rollback_int": record.format("rollback-int")}
         base.update(commands)
         Path(".claude").mkdir(exist_ok=True)
         Path(".claude/feature.json").write_text(json.dumps({"commands": base, "sensitive_paths": ["payments/*"]}))
@@ -78,7 +80,7 @@ class EngineTest(unittest.TestCase):
                 break
         self.assertEqual(len(gates), approvals, gates)
         self.assertEqual(self.state()["status"], "done", self.state())
-        self.assertEqual(self.deployed(), ["int", "prod"])
+        self.assertEqual(self.deployed(), [*INT, "prod"])
 
     def test_fix_path_has_one_approval(self):
         self.drive_to_release("bug", 1)
@@ -153,7 +155,7 @@ class EngineTest(unittest.TestCase):
         self.run_cli("approve", "do-it")
         self.run_cli("drive", "do-it")
         self.assertEqual(self.state()["status"], "blocked")
-        self.assertEqual(self.deployed(), ["int", "prod", "rollback"])
+        self.assertEqual(self.deployed(), [*INT, "prod", "rollback"])
 
     def test_failed_health_check_rolls_back_and_opens_an_incident(self):
         self.configure(health="false")
@@ -161,7 +163,7 @@ class EngineTest(unittest.TestCase):
         self.run_cli("drive", "do-it")
         self.run_cli("approve", "do-it")
         self.run_cli("drive", "do-it")
-        self.assertEqual(self.deployed(), ["int", "prod", "rollback"])
+        self.assertEqual(self.deployed(), [*INT, "prod", "rollback"])
         self.assertEqual(len(feature.items()), 2)
 
     def test_no_rollback_command_means_no_release(self):
@@ -306,10 +308,10 @@ class EngineTest(unittest.TestCase):
         self.run_cli("approve", "do-it")
         push("after.txt")
         self.run_cli("drive", "do-it")
-        self.assertEqual((self.state()["step"], self.deployed()), ("gate4", ["int", "int"]))
+        self.assertEqual((self.state()["step"], self.deployed()), ("gate4", [*INT, *INT]))
         self.run_cli("approve", "do-it")
         self.run_cli("drive", "do-it")
-        self.assertEqual(self.deployed(), ["int", "int", "prod"])
+        self.assertEqual(self.deployed(), [*INT, *INT, "prod"])
         files = subprocess.run(["git", "ls-tree", "--name-only", "main"], capture_output=True, text=True).stdout.split()
         self.assertTrue({"before.txt", "after.txt", "app.txt"} <= set(files), files)
 
@@ -385,6 +387,110 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(titles.count("# QA: test on int"), 2)
         self.assertEqual(titles.count("# Development: build one task"), 2)
 
+    def test_an_agent_that_writes_nothing_cannot_pass_on_old_files(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        feature.save(self.state(), "report")
+        os.environ["FAKE"] = "silent"
+        for run in ("qa-test", "development-review"):
+            with self.subTest(run=run), tempfile.TemporaryDirectory() as out:
+                state = self.state()
+                state["step"] = run
+                feature.run_agent(state, Path(out))
+                self.assertEqual(feature.apply_run(state, Path(out)), "output invalid")
+
+    def test_old_evidence_is_dropped_but_the_unit_log_stays(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        evidence = feature.item_dir("do-it") / "evidence"
+        (evidence / "old.txt").write_text("200")
+        git("add", "-A")
+        git("commit", "-q", "-m", "old")
+        state = self.state()
+        state["step"] = "qa-test"
+        with tempfile.TemporaryDirectory() as out:
+            feature.run_agent(state, Path(out))
+            self.assertEqual(feature.apply_run(state, Path(out)), "qa-test done")
+        self.assertEqual(sorted(p.name for p in evidence.iterdir()), ["TC-001.txt", "unit.txt"])
+
+    def test_a_report_must_name_the_tested_commit(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        folder, commit = feature.item_dir("do-it"), self.state()["tested_commit"]
+        for named, good in ((commit, True), (commit[:8], True), ("0" * 40, False), ("", False), (None, False)):
+            report = json.loads((folder / "report.json").read_text())
+            (folder / "report.json").write_text(json.dumps(dict(report, commit=named)))
+            self.assertEqual(not feature.check_output("qa-test", folder, commit), good, named)
+
+    def test_the_spending_limit_stops_agents_not_finished_work(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        state = self.state()
+        state["cost"].append({"run": "x", "usd": 1000})
+        feature.save(state, "spent")
+        self.run_cli("drive", "do-it")
+        self.assertEqual((self.state()["status"], self.state()["step"]), ("active", "gate4"))
+        self.run_cli("approve", "do-it")
+        self.run_cli("drive", "do-it")
+        self.assertEqual((self.state()["status"], self.deployed()), ("done", [*INT, "prod"]))
+        state["step"] = "qa-test"
+        feature.over_budget(state)
+        self.assertEqual(state["status"], "blocked")
+
+    def test_a_crashed_agent_says_why_and_counts_its_limit(self):
+        script = self.repo.parent / "agent.sh"
+        os.environ["FEATURE_CLAUDE"] = str(script)
+
+        def call(body):
+            script.write_text("#!/bin/sh\n" + body + "\n")
+            script.chmod(0o755)
+            return feature.claude("x", "sonnet", 1, 3, "Read", ".")
+
+        ok, cost, message = call("echo 'out of memory' >&2; exit 7")
+        self.assertEqual((ok, cost), (False, 3))
+        self.assertIn("exit code 7", message)
+        self.assertIn("out of memory", message)
+        self.assertEqual(call("""echo '{"is_error": true, "subtype": "error_max_turns", "total_cost_usd": 1}'"""),
+                         (False, 1, "error_max_turns"))
+        with mock.patch("feature.subprocess.run", side_effect=subprocess.TimeoutExpired("x", 1)):
+            ok, cost, message = feature.claude("x", "sonnet", 1, 3, "Read", ".")
+        self.assertEqual((ok, cost), (False, 3))
+        self.assertIn("timed out", message)
+        script.unlink()
+        self.assertEqual(feature.claude("x", "sonnet", 1, 3, "Read", ".")[1], 0)
+
+    def test_one_failed_health_check_does_not_roll_back(self):
+        flag = self.repo.parent / "flag"
+        self.configure(health="test -e {0} || {{ touch {0}; false; }}".format(flag))
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        self.run_cli("approve", "do-it")
+        self.run_cli("drive", "do-it")
+        self.assertTrue(flag.exists())
+        self.assertEqual((self.state()["status"], self.state()["step"]), ("active", "watch"))
+        self.assertEqual(self.deployed(), [*INT, "prod"])
+
+    def test_a_failed_rollback_rehearsal_stops_the_release(self):
+        # Fails once: a retry would roll back to the build it had just deployed and prove nothing.
+        flag = self.repo.parent / "flag"
+        self.configure(rollback_int="test -e {0} || {{ touch {0}; false; }}".format(flag))
+        self.run_cli("new", "do it", "--size", "bug")
+        self.run_cli("drive", "do-it")
+        self.assertEqual(self.state()["status"], "blocked")
+        self.assertIn("rollback", self.state()["blocked_reason"])
+        self.assertEqual(self.deployed(), ["int"])
+
+    def test_a_crash_is_shown_and_keeps_the_findings_to_fix(self):
+        self.run_cli("new", "do it", "--size", "bug")
+        state = self.state()
+        state["feedback"] = "finding X"
+        self.agent("import sys; sys.exit('out of memory')")
+        with tempfile.TemporaryDirectory() as out:
+            feature.run_agent(state, Path(out))
+            message = feature.apply_run(state, Path(out))
+        self.assertIn("out of memory", message)
+        self.assertEqual((state["feedback"], state["rounds"]), ("finding X", {"development-build": 1}))
+
     def test_hanging_command_counts_as_failure(self):
         with mock.patch("feature.subprocess.run", side_effect=subprocess.TimeoutExpired("x", 1)):
             self.assertFalse(feature.shell("x")[0])
@@ -410,7 +516,7 @@ class UnattendedTest(unittest.TestCase):
             return
         record = "echo {} >> " + str(self.deploys)
         commands = {"test": "true", "deploy_int": record.format("int"), "deploy_prod": record.format("prod"),
-                    "smoke": "true", "rollback": "true"}
+                    "smoke": "true", "rollback": "true", "rollback_int": record.format("rollback-int")}
         Path(".claude").mkdir()
         Path(".claude/feature.json").write_text(json.dumps({"commands": commands, "gates": gates, "owners": ["me"]}))
         git("add", "-A")
@@ -472,12 +578,12 @@ class UnattendedTest(unittest.TestCase):
         self.until_gate("gate1")
         self.pr(state="MERGED", mergedBy={"login": "me"})
         self.until_gate("gate4")
-        self.assertEqual(self.deployed(), ["int"])
+        self.assertEqual(self.deployed(), INT)
         self.pr(state="MERGED", mergedBy={"login": "me"})
         for _ in range(3):
             self.cycle()
         self.assertEqual(self.item()["status"], "done", self.item())
-        self.assertEqual(self.deployed(), ["int", "prod"])
+        self.assertEqual(self.deployed(), [*INT, "prod"])
 
     def test_changes_comment_and_stranger_merge(self):
         self.until_gate("gate1")

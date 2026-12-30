@@ -22,6 +22,8 @@ def put(name, data):
     path.write_text(data if isinstance(data, str) else json.dumps(data))
 
 
+if mode == "silent":
+    title = ""
 ok = {"verdict": "pass", "findings": []}
 if title == "# Product: write requirements":
     put("requirements.md", "r")
@@ -60,7 +62,8 @@ elif title == "# Development: security check":
     put("security.json", ok)
 elif title == "# QA: test on int":
     put("evidence/TC-001.txt", "200")
-    put("report.json", {"results": [{"case": "TC-001", "result": "pass", "evidence": "evidence/TC-001.txt"}]})
+    commit = re.search(r"- Commit under test: (\S+)", prompt).group(1)
+    put("report.json", {"commit": commit, "results": [{"case": "TC-001", "result": "pass", "evidence": "evidence/TC-001.txt"}]})
 elif title == "# Release: final review":
     first = mode == "weak" and not Path(os.environ["FAKE_LOG"] + ".weak").exists()
     if first:
