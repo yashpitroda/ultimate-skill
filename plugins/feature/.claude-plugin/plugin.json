@@ -1,0 +1,11 @@
+{
+  "name": "feature",
+  "version": "0.2.1",
+  "description": "Take a feature from request to prod with approvals that match its risk",
+  "author": {
+    "name": "yashpitroda"
+  },
+  "repository": "https://github.com/yashpitroda/ultimate-skill",
+  "license": "MIT",
+  "keywords": ["workflow", "feature", "release"]
+}

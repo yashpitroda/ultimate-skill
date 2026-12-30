@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "feature",
+  "version": "0.2.1",
+  "description": "Take a feature from request to prod with approvals that match its risk"
+}

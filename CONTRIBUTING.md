@@ -46,6 +46,12 @@ Behavior. This calls the model and costs money, so it does not run in CI. `--no-
 claude plugin eval plugins/<name> --no-publish
 ```
 
+A case that seeds a project (`feature` does) also needs `--scaffold`, which runs its script as you, and a tool grant:
+
+```bash
+claude plugin eval plugins/feature --no-publish --scaffold --allow-tools Bash Write Edit
+```
+
 ## Version and release
 
 Each plugin has its own [semantic version](https://semver.org), written in both `plugin.json` files:

@@ -1,0 +1,18 @@
+{
+  "main": "main",
+  "gates": "chat",
+  "owners": ["your-github-login"],
+  "commands": {
+    "test": "",
+    "deploy_int": "",
+    "deploy_prod": "",
+    "smoke": "",
+    "rollback": "",
+    "health": ""
+  },
+  "int_url": "",
+  "qa_tools": [],
+  "sensitive_paths": ["*auth*", "*payment*", "*migration*"],
+  "protected": ["scripts/deploy*"],
+  "max_usd": 90
+}
