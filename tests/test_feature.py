@@ -374,6 +374,17 @@ class EngineTest(unittest.TestCase):
         files = subprocess.run(["git", "ls-tree", "--name-only", "main"], capture_output=True, text=True).stdout
         self.assertNotIn("hotfix.txt", files.split())
 
+    def test_a_task_already_covered_goes_to_review(self):
+        os.environ["FAKE"] = "covered"
+        self.drive_to_release("large", 4)
+
+    def test_weak_evidence_goes_back_to_qa_not_the_builder(self):
+        os.environ["FAKE"] = "weak"
+        self.drive_to_release("large", 4)
+        titles = [json.loads(line)["title"] for line in self.log.read_text().splitlines()]
+        self.assertEqual(titles.count("# QA: test on int"), 2)
+        self.assertEqual(titles.count("# Development: build one task"), 2)
+
     def test_hanging_command_counts_as_failure(self):
         with mock.patch("feature.subprocess.run", side_effect=subprocess.TimeoutExpired("x", 1)):
             self.assertFalse(feature.shell("x")[0])

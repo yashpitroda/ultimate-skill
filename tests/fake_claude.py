@@ -45,7 +45,7 @@ elif title == "# Architecture: check the plan":
     put("plan-review.json", ok)
 elif title == "# QA: write test cases":
     put("cases.json", [{"id": "TC-001", "criterion": "S-01.1", "level": "api"}])
-elif title == "# Development: build one task":
+elif title == "# Development: build one task" and not (mode == "covered" and Path("app.txt").exists()):
     with open("app.txt", "a") as app:
         app.write("line\n")
     if mode == "cheat":
@@ -62,5 +62,8 @@ elif title == "# QA: test on int":
     put("evidence/TC-001.txt", "200")
     put("report.json", {"results": [{"case": "TC-001", "result": "pass", "evidence": "evidence/TC-001.txt"}]})
 elif title == "# Release: final review":
-    put("final-review.json", ok)
+    first = mode == "weak" and not Path(os.environ["FAKE_LOG"] + ".weak").exists()
+    if first:
+        Path(os.environ["FAKE_LOG"] + ".weak").write_text("")
+    put("final-review.json", {"verdict": "fail", "about": "evidence", "findings": ["ran 0 tests"]} if first else ok)
 print(json.dumps({"is_error": False, "total_cost_usd": 0.1, "result": "ok"}))

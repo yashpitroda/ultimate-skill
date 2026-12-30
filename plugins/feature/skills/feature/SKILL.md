@@ -22,7 +22,7 @@ You talk to the user. `scripts/feature.py` (next to this file) decides every ste
 Once per product. Never overwrite a file; show the difference and ask.
 
 1. Read the code. Write `docs/architecture.md`: modules, conventions, reusable components, APIs, how to run and test. For a UI product, record colours, type and components in `docs/DESIGN.md`. For a new product, interview the user and write `docs/brief.md`.
-2. Copy `assets/feature.example.json` to `.claude/feature.json`. Fill commands from the project. Ask for any you cannot find; never invent one. Without int or rollback, say that nothing will be released. Without `health`, say there is no monitoring.
+2. Copy `assets/feature.example.json` to `.claude/feature.json`. Fill commands from the project. Ask for any you cannot find; never invent one. Without int or rollback, say that nothing will be released. Without `health`, say there is no monitoring. QA can use `curl` and Playwright; for a CLI or library, add what it may run to `qa_tools`, such as `Bash(python3 *)`.
 3. Unattended (laptop closed): copy this whole folder to `.claude/skills/feature/` and `assets/feature.yml` to `.github/workflows/`, set `gates` to `pr` and `owners` to the user's GitHub login. List what the user must do: add the secrets, allow Actions to create pull requests, add setup and deploy steps to the workflow, protect `main`, create the `int` and `prod` environments for deploy secrets, and keep "Automatically delete head branches" off (a merged gate would delete the item's state).
 4. Show the changes and ask before committing to `main`.
 

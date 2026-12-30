@@ -11,6 +11,7 @@
     "health": ""
   },
   "int_url": "",
+  "qa_tools": [],
   "sensitive_paths": ["*auth*", "*payment*", "*migration*"],
   "protected": ["scripts/deploy*"],
   "max_usd": 90

@@ -531,6 +531,9 @@ def run_agent(state, out):
         (out / "patch").write_text("")
         return result
     model, turns, dollars, tools = model_for(run, state), *RUNS[run][1:4]
+    if run in ("qa-test", "release-final-review"):
+        # A CLI or library has no URL; the project names what QA may run to reach it.
+        tools = ",".join([tools, *config().get("qa_tools", [])])
     if run in ISOLATED:
         # Without an allow rule, file tools work only inside the working folder.
         tools = tools.replace("Read,Glob,Grep,", "")
@@ -650,7 +653,9 @@ def apply_run(state, out):
         return "output invalid"
     if git("diff", "--cached", "--name-only"):
         git("commit", "-q", "-m", "feat({}): {}".format(state["id"], run))
-    elif run == "development-build":
+    elif run == "development-build" and (state["fixing"] or not git(
+            "diff", "--name-only", config()["main"] + "...HEAD", "--", ".", ":!" + ITEMS)):
+        # An earlier task may already cover this one; the review judges that. A fix must change something.
         fail(state, run, "The build changed nothing. " + result["message"])
         return "nothing built"
     route_result(state, run, folder)
@@ -662,6 +667,10 @@ def route_result(state, run, folder):
     if run in VERDICTS:
         verdict = read_json(folder / RUNS[run][4][0])
         if verdict["verdict"] == "fail":
+            if run == "release-final-review" and verdict.get("about") == "evidence":
+                # The code may be fine; only QA can redo evidence.
+                fail(state, run, "\n".join(map(str, verdict.get("findings", []))), "qa-test")
+                return
             if run in ("development-security", "release-final-review"):
                 state["fixing"] = True
             fail(state, run, "\n".join(map(str, verdict.get("findings", []))), WRITER[run])
